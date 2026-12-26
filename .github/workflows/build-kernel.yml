@@ -169,6 +169,96 @@ jobs:
           grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
           grep -Fq 'ksu_handle_sys_reboot' kernel/reboot.c
 
+      - name: Pre-apply KernelSU kernel source patches
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYKSUSRC'
+          from pathlib import Path
+
+          # KernelSU Kbuild normally patches these files lazily from drivers/kernelsu/Kbuild.
+          # That races with parallel builds: fs/ and kernel/seccomp users can be compiled before
+          # Kbuild edits the source, leaving missing/duplicate symbols or mismatched struct layout.
+          # Apply the exact same compatibility patches deterministically before the build starts.
+
+          ns = Path("fs/namespace.c")
+          text = ns.read_text()
+          if "static int can_umount(" not in text and "int path_umount(" not in text:
+              anchor = "static bool is_mnt_ns_file(struct dentry *dentry)"
+              if anchor not in text:
+                  raise SystemExit("fs/namespace.c anchor not found")
+              patch = r'''static int can_umount(const struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+
+          	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          		return -EINVAL;
+          	if (!may_mount())
+          		return -EPERM;
+          	if (path->dentry != path->mnt->mnt_root)
+          		return -EINVAL;
+          	if (!check_mnt(mnt))
+          		return -EINVAL;
+          	if (mnt->mnt.mnt_flags & MNT_LOCKED)
+          		return -EINVAL;
+          	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          		return -EPERM;
+          	return 0;
+          }
+
+          int path_umount(struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+          	int ret;
+
+          	ret = can_umount(path, flags);
+          	if (!ret)
+          		ret = do_umount(mnt, flags);
+
+          	dput(path->dentry);
+          	mntput_no_expire(mnt);
+          	return ret;
+          }
+
+          '''
+              ns.write_text(text.replace(anchor, patch + anchor, 1))
+              print("Patched fs/namespace.c with path_umount")
+          else:
+              print("fs/namespace.c already has path_umount")
+
+          ih = Path("fs/internal.h")
+          text = ih.read_text()
+          if "\nint path_umount(" not in text:
+              anchor = "extern void __init mnt_init(void);"
+              if anchor not in text:
+                  raise SystemExit("fs/internal.h anchor not found")
+              ih.write_text(text.replace(anchor, anchor + "\nint path_umount(struct path *path, int flags);", 1))
+              print("Declared path_umount in fs/internal.h")
+
+          seccomp = Path("include/linux/seccomp.h")
+          text = seccomp.read_text()
+          changed = False
+          if "atomic_t filter_count;" not in text:
+              if "\tint mode;\n" not in text:
+                  raise SystemExit("seccomp.h struct seccomp anchor not found")
+              text = text.replace("\tint mode;\n", "\tint mode;\n\tatomic_t filter_count;\n", 1)
+              changed = True
+              print("Added filter_count to struct seccomp")
+          if "#include <linux/atomic.h>" not in text:
+              inc = "#include <linux/thread_info.h>"
+              if inc not in text:
+                  raise SystemExit("seccomp.h include anchor not found")
+              text = text.replace(inc, inc + "\n#include <linux/atomic.h>", 1)
+              changed = True
+              print("Added linux/atomic.h include to seccomp.h")
+          if changed:
+              seccomp.write_text(text)
+          PYKSUSRC
+
+          grep -n 'path_umount' fs/namespace.c fs/internal.h
+          grep -n 'filter_count\|linux/atomic.h' include/linux/seccomp.h
+
       - name: Restore missing scripts/min-tool-version.sh
         shell: bash
         run: |
@@ -431,13 +521,15 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            first=$(grep -n -i -E 'error:|fatal error|undefined reference|No such file|not found|collect2|Error [0-9]|Killed|Segmentation fault' out/build.log | grep -v -i 'LLVM ERROR: IO failure on output stream' | head -n 1 | cut -d: -f1 || true)
+            first=$(grep -n -i -E 'error:|fatal error|undefined (symbol|reference)|No such file|collect2|Error [0-9]|Killed|Segmentation fault|LLVM ERROR' out/build.log \
+              | grep -v -i -E 'LLVM ERROR: IO failure on output stream|KernelSU: .*usr/include not found|preinit disabled' \
+              | head -n 1 | cut -d: -f1 || true)
             if [ -n "$first" ]; then
               start=$((first > 6 ? first - 6 : 1))
               end=$((first + 18))
               msg=$(sed -n "${start},${end}p" out/build.log | tr '\n' ' ')
             else
-              msg=$(grep -v -F 'LLVM ERROR: IO failure on output stream' out/build.log | tail -c 3500 | tr '\n' ' ')
+              msg=$(grep -v -i -E 'LLVM ERROR: IO failure on output stream|KernelSU: .*usr/include not found|preinit disabled' out/build.log | tail -c 3500 | tr '\n' ' ')
             fi
             msg=${msg:0:3500}
             echo "::error title=Build failed rc=${rc}::${msg}"
