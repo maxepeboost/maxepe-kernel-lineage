@@ -29,13 +29,13 @@ jobs:
             libelf-dev libssl-dev libtinfo5 make python3 python-is-python3 \
             unzip wget xz-utils zip zlib1g-dev gcc-aarch64-linux-gnu
 
-      - name: Download AOSP Clang 11 (r383902) toolchain
+      - name: Download AOSP Clang 22 (r596125) toolchain
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$HOME/toolchains/clang"
           curl -fL --retry 3 --retry-delay 3 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-17.0.0_r1/clang-r596125.tar.gz" \
             -o /tmp/clang.tar.gz
           tar -xzf /tmp/clang.tar.gz -C "$HOME/toolchains/clang"
           test -x "$HOME/toolchains/clang/bin/clang"
