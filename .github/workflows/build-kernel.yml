@@ -236,28 +236,25 @@ jobs:
               ih.write_text(text.replace(anchor, anchor + "\nint path_umount(struct path *path, int flags);", 1))
               print("Declared path_umount in fs/internal.h")
 
-          seccomp = Path("include/linux/seccomp.h")
-          text = seccomp.read_text()
-          changed = False
-          if "atomic_t filter_count;" not in text:
-              if "\tint mode;\n" not in text:
-                  raise SystemExit("seccomp.h struct seccomp anchor not found")
-              text = text.replace("\tint mode;\n", "\tint mode;\n\tatomic_t filter_count;\n", 1)
-              changed = True
-              print("Added filter_count to struct seccomp")
-          if "#include <linux/atomic.h>" not in text:
-              inc = "#include <linux/thread_info.h>"
-              if inc not in text:
-                  raise SystemExit("seccomp.h include anchor not found")
-              text = text.replace(inc, inc + "\n#include <linux/atomic.h>", 1)
-              changed = True
-              print("Added linux/atomic.h include to seccomp.h")
-          if changed:
-              seccomp.write_text(text)
+          # KernelSU's Kbuild would otherwise patch struct seccomp in the 4.14
+          # header, changing struct task_struct layout and module symbol CRCs.
+          # The only user of filter_count is compiled out on 4.14, so disable
+          # that header patch to keep the stock module ABI intact.
+          kbuild = Path("KernelSU-Next/kernel/Kbuild")
+          text = kbuild.read_text()
+          marker = 'ifneq ($(shell grep -q "atomic_t filter_count;"'
+          if marker in text:
+              start = text.index(marker)
+              end = text.index("\nendif\n", start) + len("\nendif\n")
+              text = text[:start] + "# KernelSU: seccomp filter_count header patch skipped for 4.14 ABI compatibility\n" + text[end:]
+              kbuild.write_text(text)
+              print("Disabled KernelSU seccomp header patch to preserve struct layout")
+          else:
+              print("KernelSU seccomp header patch already disabled")
           PYKSUSRC
 
           grep -n 'path_umount' fs/namespace.c fs/internal.h
-          grep -n 'filter_count\|linux/atomic.h' include/linux/seccomp.h
+          ! grep -Fq 'ifneq ($(shell grep -q "atomic_t filter_count;"' KernelSU-Next/kernel/Kbuild
 
       - name: Restore missing scripts/min-tool-version.sh
         shell: bash
@@ -318,8 +315,10 @@ jobs:
             fi
           }
 
-          # Release name
-          cfg --set-str LOCALVERSION "-maxepe"
+          # Release name: Makefile already adds EXTRAVERSION=-openela, so
+          # LOCALVERSION must be "-perf-g<stock commit>" to reproduce the exact
+          # release 4.14.357-openela-perf-g2f6fa004a57d of the installed ROM.
+          cfg --set-str LOCALVERSION "-perf-g2f6fa004a57d"
           cfg --disable LOCALVERSION_AUTO
 
           # Timer frequency: 250 Hz
@@ -385,11 +384,11 @@ jobs:
           cfg --disable KSU_WITH_KPROBES
           cfg --disable KSU_DEBUG
 
-          # Disable module signature enforcement: vendor modules come from the
-          # installed LineageOS build and are signed with the ROM build key.
-          cfg --disable MODULE_SIG
+          # Keep CONFIG_MODULE_SIG=y to preserve struct module layout and CRCs
+          # (vendor modules were built against a MODULE_SIG=y stock kernel).
+          # Only disable forced enforcement so ROM-signed modules still load.
+          cfg --enable MODULE_SIG
           cfg --disable MODULE_SIG_FORCE
-          cfg --disable MODULE_SIG_ALL
 
           # Disable heavyweight debug instrumentation
           for opt in \
@@ -412,12 +411,21 @@ jobs:
           for opt in \
             SLUB_DEBUG PAGE_OWNER DEBUG_PAGEALLOC PAGE_POISONING PAGE_EXTENSION \
             DEBUG_SPINLOCK DEBUG_MUTEXES DEBUG_FS QCOM_RTB \
-            PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG MODULE_SIG_FORCE; do
+            PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG_FORCE; do
             if grep -q "^CONFIG_${opt}=y$" out/.config; then
               echo "Config gate failed: CONFIG_${opt} is still enabled."
               exit 1
             fi
           done
+
+          if ! grep -q '^CONFIG_MODULE_SIG=y$' out/.config; then
+            echo "Config gate failed: CONFIG_MODULE_SIG must stay enabled for module ABI compatibility."
+            exit 1
+          fi
+          if ! grep -Fq 'CONFIG_LOCALVERSION="-perf-g2f6fa004a57d"' out/.config; then
+            echo "Config gate failed: LOCALVERSION does not match the installed LineageOS kernel release."
+            exit 1
+          fi
 
           for gov in PERFORMANCE POWERSAVE USERSPACE ONDEMAND CONSERVATIVE SCHEDUTIL; do
             if ! grep -q "^CONFIG_CPU_FREQ_GOV_${gov}=y$" out/.config; then
@@ -496,6 +504,9 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH="$HOME/toolchains/clang/bin:$PATH"
+          # Make scripts/setlocalversion skip the dirty-tree "+" suffix:
+          # we already reproduce the exact stock release in CONFIG_LOCALVERSION.
+          export LOCALVERSION=""
 
           clang --version | head -n 1
           ld.lld --version | head -n 1
