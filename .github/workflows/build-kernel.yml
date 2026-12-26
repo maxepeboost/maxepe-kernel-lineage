@@ -1,0 +1,453 @@
+name: Build maxepe LineageOS 24 kernel for nabu (4.14.357 + KSU Next v3.4.2)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build LineageOS 24 kernel (nabu, KSU Next v3.4.2, maxepe tweaks)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout LineageOS kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: lineage-24.0
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates curl flex git \
+            libelf-dev libssl-dev libtinfo5 make python3 python-is-python3 \
+            unzip wget xz-utils zip zlib1g-dev gcc-aarch64-linux-gnu
+
+      - name: Download AOSP Clang 11 (r383902) toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/toolchains/clang"
+          curl -fL --retry 3 --retry-delay 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" \
+            -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C "$HOME/toolchains/clang"
+          test -x "$HOME/toolchains/clang/bin/clang"
+          test -x "$HOME/toolchains/clang/bin/ld.lld"
+          echo "$HOME/toolchains/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/toolchains/clang/bin/clang" --version | head -n 1
+
+      - name: Integrate KernelSU Next (legacy branch, reported version 33355)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --depth=1 --branch legacy \
+            https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+
+          # Official KernelSU Next v3.4.2 manager APK (33355) uses this signer.
+          grep -q '^ifndef KSU_NEXT_MANAGER_SIZE' KernelSU-Next/kernel/Kbuild
+          grep -q '^KSU_NEXT_MANAGER_SIZE := 0x3e6$' KernelSU-Next/kernel/Kbuild
+          grep -q '^KSU_NEXT_MANAGER_HASH := 79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7$' KernelSU-Next/kernel/Kbuild
+
+          rm -rf drivers/kernelsu
+          ln -s "${GITHUB_WORKSPACE}/KernelSU-Next/kernel" drivers/kernelsu
+
+          python3 - <<'PYREG'
+          from pathlib import Path
+
+          kconfig = Path("drivers/Kconfig")
+          ktext = kconfig.read_text()
+          kline = 'source "drivers/kernelsu/Kconfig"'
+          if kline not in ktext:
+              lines = ktext.splitlines()
+              endmenus = [i for i, line in enumerate(lines) if line.strip() == "endmenu"]
+              if not endmenus:
+                  raise SystemExit("Could not find endmenu in drivers/Kconfig")
+              lines.insert(endmenus[-1], kline)
+              kconfig.write_text("\n".join(lines) + "\n")
+              print("Registered KernelSU Kconfig in drivers/Kconfig")
+          else:
+              print("KernelSU Kconfig registration already exists")
+
+          makefile = Path("drivers/Makefile")
+          mtext = makefile.read_text()
+          mline = "obj-$(CONFIG_KSU) += kernelsu/"
+          if mline not in mtext:
+              makefile.write_text(mtext.rstrip() + "\n\n" + mline + "\n")
+              print("Registered KernelSU objects in drivers/Makefile")
+          else:
+              print("KernelSU Makefile registration already exists")
+          PYREG
+
+          python3 - <<'PYHOOKS'
+          from pathlib import Path
+          import re
+
+          def inject_once(path, anchor, marker, code):
+              p = Path(path)
+              text = p.read_text()
+              if marker in text:
+                  print(f"Already present: {marker} in {path}")
+                  return
+              if anchor not in text:
+                  raise SystemExit(f"KSU integration anchor not found in {path}: {anchor}")
+              p.write_text(text.replace(anchor, code + "\n" + anchor, 1))
+              print(f"Integrated {marker} in {path}")
+
+          inject_once(
+              "fs/exec.c",
+              "return do_execveat_common(AT_FDCWD, filename, argv, envp, 0);",
+              "ksu_handle_execveat(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_execveat_hook __read_mostly;\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\nextern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\nif (unlikely(ksu_execveat_hook)) ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0); else ksu_handle_execveat_sucompat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n#endif",
+          )
+          inject_once(
+              "fs/open.c",
+              "if (mode & ~S_IRWXO)",
+              "ksu_handle_faccessat(",
+              "#ifdef CONFIG_KSU\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\nksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif",
+          )
+          inject_once(
+              "fs/read_write.c",
+              "ret = vfs_read(f.file, buf, count, &pos);",
+              "ksu_handle_vfs_read(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);\nif (unlikely(ksu_vfs_read_hook)) { loff_t *p_pos = &pos; ksu_handle_vfs_read(&f.file, &buf, &count, &p_pos); }\n#endif",
+          )
+          inject_once(
+              "fs/stat.c",
+              "error = vfs_fstatat(dfd, filename, &stat, flag);",
+              "ksu_handle_stat(",
+              "#ifdef CONFIG_KSU\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\nksu_handle_stat(&dfd, &filename, &flag);\n#endif",
+          )
+          inject_once(
+              "drivers/input/input.c",
+              "if (is_event_supported(type, dev->evbit, EV_MAX))",
+              "ksu_handle_input_handle_event(",
+              "#ifdef CONFIG_KSU\nextern bool ksu_input_hook __read_mostly;\nextern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\nif (unlikely(ksu_input_hook)) ksu_handle_input_handle_event(&type, &code, &value);\n#endif",
+          )
+
+          reboot_path = Path("kernel/reboot.c")
+          reboot_text = reboot_path.read_text()
+          if "ksu_handle_sys_reboot" not in reboot_text:
+              signature = re.search(
+                  r"SYSCALL_DEFINE4\s*\(\s*reboot\b[\s\S]*?\)\s*\{",
+                  reboot_text,
+              )
+              if not signature:
+                  raise SystemExit("Could not locate SYSCALL_DEFINE4(reboot, ...) in kernel/reboot.c")
+              declaration = (
+                  "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                  "#endif\n\n"
+              )
+              reboot_text = reboot_text[:signature.start()] + declaration + reboot_text[signature.start():]
+              signature = re.search(
+                  r"SYSCALL_DEFINE4\s*\(\s*reboot\b[\s\S]*?\)\s*\{",
+                  reboot_text,
+              )
+              if not signature:
+                  raise SystemExit("Could not re-find reboot syscall after adding declaration")
+              call = (
+                  "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                  "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                  "#endif\n"
+              )
+              reboot_text = reboot_text[:signature.end()] + call + reboot_text[signature.end():]
+              reboot_path.write_text(reboot_text)
+              print("Integrated required ksu_handle_sys_reboot hook in kernel/reboot.c")
+          else:
+              print("Reboot hook already present in kernel/reboot.c")
+          PYHOOKS
+
+          grep -Fq 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
+          grep -Fq 'ksu_handle_sys_reboot' kernel/reboot.c
+
+      - name: Configure LineageOS kernel (nabu) + maxepe options
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          mkdir -p out
+
+          export CC=clang
+          export LD=ld.lld
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          make O=out ARCH=arm64 vendor/sm8150-perf_defconfig
+          scripts/kconfig/merge_config.sh -m -O out \
+            arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
+            arch/arm64/configs/vendor/xiaomi/nabu.config
+
+          cfg() { ./scripts/config --file out/.config "$@"; }
+          enable_if_defined() {
+            local symbol="$1"
+            if grep -RqsE "^[[:space:]]*(menuconfig|config)[[:space:]]+${symbol}([[:space:]]|$)" \
+              --include='Kconfig' --include='Kconfig.*' \
+              --exclude-dir=.git --exclude-dir=out .; then
+              cfg --enable "${symbol}"
+              echo "Enabled ${symbol}"
+            else
+              echo "Not defined in this source tree: ${symbol}"
+            fi
+          }
+
+          # Release name
+          cfg --set-str LOCALVERSION "-maxepe"
+          cfg --disable LOCALVERSION_AUTO
+
+          # Timer frequency: 250 Hz (like stock Xiaomi/AOSP defaults)
+          cfg --disable HZ_100
+          cfg --enable HZ_250
+          cfg --disable HZ_300
+          cfg --disable HZ_1000
+
+          # ZRAM (stable, like stock)
+          cfg --enable ZRAM
+          enable_if_defined ZRAM_WRITEBACK
+
+          # All I/O schedulers; default CFQ like stock
+          for s in IOSCHED_NOOP IOSCHED_DEADLINE IOSCHED_CFQ IOSCHED_BFQ IOSCHED_MQ_DEADLINE IOSCHED_KYBER MQ_IOSCHED_DEADLINE MQ_IOSCHED_KYBER; do
+            enable_if_defined "$s"
+          done
+          cfg --disable DEFAULT_DEADLINE
+          cfg --disable DEFAULT_NOOP
+          cfg --enable DEFAULT_CFQ
+
+          # All CPU governors; default schedutil
+          cfg --enable CPU_FREQ
+          cfg --enable CPU_FREQ_GOV_PERFORMANCE
+          cfg --enable CPU_FREQ_GOV_POWERSAVE
+          cfg --enable CPU_FREQ_GOV_USERSPACE
+          cfg --enable CPU_FREQ_GOV_ONDEMAND
+          cfg --enable CPU_FREQ_GOV_CONSERVATIVE
+          cfg --enable CPU_FREQ_GOV_SCHEDUTIL
+          enable_if_defined CPU_FREQ_GOV_INTERACTIVE
+          cfg --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE
+          cfg --disable CPU_FREQ_DEFAULT_GOV_POWERSAVE
+          cfg --disable CPU_FREQ_DEFAULT_GOV_USERSPACE
+          cfg --disable CPU_FREQ_DEFAULT_GOV_ONDEMAND
+          cfg --disable CPU_FREQ_DEFAULT_GOV_CONSERVATIVE
+          cfg --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+          cfg --disable CPU_FREQ_DEFAULT_GOV_INTERACTIVE
+
+          # GPU/devfreq governors + stock frequency tables
+          for g in DEVFREQ_GOV_SIMPLE_ONDEMAND DEVFREQ_GOV_PERFORMANCE DEVFREQ_GOV_POWERSAVE \
+                   DEVFREQ_GOV_USERSPACE DEVFREQ_GOV_PASSIVE DEVFREQ_GOV_CPUFREQ \
+                   DEVFREQ_GOV_QCOM_BW_HWMON DEVFREQ_GOV_QCOM_CACHE_HWMON DEVFREQ_GOV_MEMLAT \
+                   DEVFREQ_GOV_QCOM_ADRENO_TZ DEVFREQ_GOV_QCOM_GPUBW_MON DEVFREQ_GOV_CDSPL3 \
+                   CPU_FREQ_TABLE QCOM_KGSL; do
+            enable_if_defined "$g"
+          done
+          cfg --set-str QCOM_ADRENO_DEFAULT_GOVERNOR "msm-adreno-tz"
+
+          # TCP congestion control: keep BBR default, all common algorithms available
+          enable_if_defined TCP_CONG_ADVANCED
+          enable_if_defined TCP_CONG_CUBIC
+          enable_if_defined TCP_CONG_BBR
+          enable_if_defined TCP_CONG_WESTWOOD
+          cfg --disable DEFAULT_CUBIC
+          cfg --disable DEFAULT_WESTWOOD
+          cfg --disable DEFAULT_RENO
+          enable_if_defined DEFAULT_BBR
+
+          # KernelSU Next (manual hooks, non-GKI)
+          cfg --enable KSU
+          cfg --enable KSU_MANUAL_HOOK
+          cfg --disable KSU_KPROBES_HOOK
+          cfg --disable KSU_SYSCALL_TABLE_HOOK
+          cfg --disable KSU_WITH_KPROBES
+          cfg --disable KSU_DEBUG
+
+          # Disable module signature enforcement: vendor modules in the installed
+          # LineageOS ROM were signed with the ROM build key, not ours.
+          cfg --disable MODULE_SIG
+          cfg --disable MODULE_SIG_FORCE
+          cfg --disable MODULE_SIG_ALL
+
+          # Disable heavyweight debug instrumentation
+          for opt in \
+            SLUB_DEBUG SLUB_DEBUG_ON \
+            PAGE_OWNER PAGE_OWNER_ENABLE_DEFAULT \
+            DEBUG_PAGEALLOC DEBUG_PAGEALLOC_ENABLE_DEFAULT \
+            PAGE_POISONING PAGE_POISONING_ENABLE_DEFAULT PAGE_POISONING_NO_SANITY PAGE_POISONING_ZERO \
+            PAGE_EXTENSION \
+            DEBUG_SPINLOCK DEBUG_SPINLOCK_BITE_ON_BUG DEBUG_SPINLOCK_PANIC_ON_BUG \
+            DEBUG_MUTEXES DEBUG_FS \
+            QCOM_RTB QCOM_RTB_SEPARATE_CPUS \
+            PANIC_ON_OOPS PANIC_ON_SCHED_BUG \
+            DEBUG_INFO DEBUG_INFO_REDUCED; do
+            cfg --disable "$opt"
+          done
+
+          make O=out ARCH=arm64 olddefconfig
+
+          # Hard verification gates
+          for opt in \
+            SLUB_DEBUG PAGE_OWNER DEBUG_PAGEALLOC PAGE_POISONING PAGE_EXTENSION \
+            DEBUG_SPINLOCK DEBUG_MUTEXES DEBUG_FS QCOM_RTB \
+            PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG MODULE_SIG_FORCE; do
+            if grep -q "^CONFIG_${opt}=y$" out/.config; then
+              echo "::error::Option CONFIG_${opt} is still enabled."
+              exit 1
+            fi
+          done
+
+          for gov in PERFORMANCE POWERSAVE USERSPACE ONDEMAND CONSERVATIVE SCHEDUTIL; do
+            grep -q "^CONFIG_CPU_FREQ_GOV_${gov}=y$" out/.config || {
+              echo "::error::CPU governor ${gov} is missing."
+              exit 1
+            }
+          done
+          grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y$' out/.config || {
+            echo "::error::Default CPU governor is not schedutil."
+            exit 1
+          }
+          grep -q '^CONFIG_HZ_250=y$' out/.config || {
+            echo "::error::HZ is not 250."
+            exit 1
+          }
+          grep -q '^CONFIG_DEFAULT_CFQ=y$' out/.config || {
+            echo "::error::Default I/O scheduler is not CFQ."
+            exit 1
+          }
+          grep -q '^CONFIG_ZRAM=y$' out/.config || {
+            echo "::error::ZRAM is not enabled."
+            exit 1
+          }
+          grep -q '^CONFIG_KSU=y$' out/.config || {
+            echo "::error::KernelSU Next was dropped by olddefconfig."
+            exit 1
+          }
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config || {
+            echo "::error::KernelSU manual hooks are not enabled."
+            exit 1
+          }
+
+          {
+            grep -E '^(CONFIG_LOCALVERSION=|CONFIG_HZ=|CONFIG_ZRAM=|CONFIG_ZRAM_|CONFIG_IOSCHED_|CONFIG_DEFAULT_IOSCHED=|CONFIG_CPU_FREQ_DEFAULT_GOV_|CONFIG_CPU_FREQ_GOV_|CONFIG_DEVFREQ_GOV_|CONFIG_TCP_CONG_|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR=)' out/.config || true
+            for opt in SLUB_DEBUG PAGE_OWNER DEBUG_PAGEALLOC PAGE_POISONING DEBUG_SPINLOCK DEBUG_MUTEXES DEBUG_FS QCOM_RTB PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG MODULE_SIG_FORCE DEBUG_INFO; do
+              if grep -q "^# CONFIG_${opt} is not set$" out/.config; then
+                echo "# CONFIG_${opt} is not set"
+              fi
+            done
+          } | tee out/maxepe-config-summary.txt
+
+      - name: Build kernel Image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$HOME/toolchains/clang/bin:$PATH"
+
+          clang --version | head -n 1
+          ld.lld --version | head -n 1
+          aarch64-linux-gnu-ld --version | head -n 1
+
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld \
+            KBUILD_BUILD_USER=maxepe \
+            KBUILD_BUILD_HOST=github-actions \
+            KSU_VERSION_OVERRIDE=33355 \
+            KSU_VERSION_TAG_OVERRIDE=v3.4.2 \
+            Image 2>&1 | tee out/build.log
+
+          test -s out/arch/arm64/boot/Image
+          test -s out/System.map
+          echo "Kernel release: $(make -s O=out ARCH=arm64 CC=clang LD=ld.lld CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)"
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+          echo "KernelSU hooks in System.map:"
+          grep -E ' (ksu_handle_sys_reboot|ksu_handle_execveat|ksu_handle_faccessat|ksu_handle_stat|ksu_handle_vfs_read|ksu_handle_input_handle_event)$' out/System.map || true
+
+      - name: Pack boot.img from stock LineageOS 24.0 boot.img
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifact-out
+
+          python3 - <<'PY'
+          import hashlib, io, struct, urllib.request
+          from pathlib import Path
+
+          url = "https://mirrorbits.lineageos.org/full/nabu/20261220/boot.img"
+          expected = "e599e6b742d3ab839814e0b688a4ea89bee9800ad201b83be0cf0c9f9407d98a"
+          req = urllib.request.Request(url, headers={"User-Agent": "maxepe-kernel-ci"})
+          with urllib.request.urlopen(req, timeout=300) as resp:
+              ref = resp.read()
+          got = hashlib.sha256(ref).hexdigest()
+          assert got == expected, f"stock boot.img sha256 mismatch: {got} != {expected}"
+          print(f"stock boot.img: {len(ref)} bytes, sha256 OK")
+
+          assert ref[:8] == b"ANDROID!", "not boot.img"
+          header_version = struct.unpack_from("<I", ref, 40)[0]
+          assert header_version == 3, f"unexpected boot header version {header_version}"
+          header_size = struct.unpack_from("<I", ref, 20)[0]
+          assert header_size == 1580, f"unexpected header size {header_size}"
+
+          src_kernel_size = struct.unpack_from("<I", ref, 8)[0]
+          ramdisk_size = struct.unpack_from("<I", ref, 12)[0]
+          page = 4096
+          align = lambda v: (v + page - 1) // page * page
+
+          ramdisk_off = page + align(src_kernel_size)
+          ramdisk = ref[ramdisk_off:ramdisk_off + ramdisk_size]
+          assert len(ramdisk) == ramdisk_size
+
+          kernel = Path("out/arch/arm64/boot/Image").read_bytes()
+          assert kernel[0x38:0x3c] == b"ARM\x64", "new Image is not an ARM64 Linux Image"
+          assert len(kernel) < 120 * 1024 * 1024, "kernel too large for boot partition"
+
+          header = bytearray(ref[:page])
+          struct.pack_into("<I", header, 8, len(kernel))
+
+          out = bytes(header) + kernel + b"\0" * (align(len(kernel)) - len(kernel)) \
+                + ramdisk + b"\0" * (align(len(ramdisk)) - len(ramdisk))
+
+          out_path = Path("artifact-out/boot-maxepe-lineage-24.0-4.14.357.img")
+          out_path.write_bytes(out)
+
+          # Read-back verification
+          chk = out_path.read_bytes()
+          assert chk[:page] == bytes(header)
+          chk_k = struct.unpack_from("<I", chk, 8)[0]
+          chk_r = struct.unpack_from("<I", chk, 12)[0]
+          assert chk_k == len(kernel) and chk_r == ramdisk_size
+          assert chk[page:page + chk_k] == kernel
+          chk_ro = page + align(chk_k)
+          assert chk[chk_ro:chk_ro + chk_r] == ramdisk
+
+          print(f"new kernel size: {len(kernel)} bytes (stock {src_kernel_size})")
+          print(f"boot.img: {len(out)} bytes, sha256={hashlib.sha256(out).hexdigest()}")
+          PY
+
+          cp out/.config artifact-out/kernel.config
+          cp out/maxepe-config-summary.txt artifact-out/
+          cp out/build.log artifact-out/
+          cp out/System.map artifact-out/
+          sha256sum artifact-out/boot-maxepe-lineage-24.0-4.14.357.img | tee artifact-out/boot.img.sha256
+
+      - name: Upload kernel artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maxepe-lineage-24.0-nabu-kernel
+          path: artifact-out/**
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
