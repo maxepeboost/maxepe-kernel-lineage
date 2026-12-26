@@ -291,6 +291,41 @@ jobs:
           chmod +x scripts/min-tool-version.sh
           scripts/min-tool-version.sh binutils
 
+      - name: Patch ZRAM to LZ4-only compressor
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_ZRAM_ONLY_LZ4'
+          from pathlib import Path
+          import re
+
+          zcomp = Path("drivers/block/zram/zcomp.c")
+          text = zcomp.read_text()
+          backends = 'static const char * const backends[] = {\n\t"lz4",\n\tNULL\n};'
+          updated, count = re.subn(
+              r"static const char \* const backends\[\] = \{.*?\n\};",
+              backends,
+              text,
+              count=1,
+              flags=re.DOTALL,
+          )
+          if count != 1:
+              raise SystemExit("Could not find zram backends[] table")
+          zcomp.write_text(updated)
+
+          kconfig = Path("drivers/block/zram/Kconfig")
+          text = kconfig.read_text()
+          if "select CRYPTO_LZO" in text:
+              text = text.replace("select CRYPTO_LZO", "select CRYPTO_LZ4", 1)
+          if "select CRYPTO_LZ4" not in text:
+              raise SystemExit("Could not switch ZRAM Kconfig to CRYPTO_LZ4")
+          kconfig.write_text(text)
+          print("Patched ZRAM: LZ4-only backends, select CRYPTO_LZ4")
+          PY_ZRAM_ONLY_LZ4
+
+          grep -n -A3 'static const char \* const backends' drivers/block/zram/zcomp.c
+          grep -n 'select CRYPTO_' drivers/block/zram/Kconfig
+
       - name: Configure LineageOS kernel (nabu) + maxepe options
         shell: bash
         run: |
@@ -338,14 +373,16 @@ jobs:
           cfg --disable HZ_300
           cfg --disable HZ_1000
 
-          # ZRAM: keep LZ4 as the default compressor.
-          # CRYPTO_ZSTD is temporarily disabled for the boot-test build: with
-          # ZSTD enabled the Image grew ~2 MB (57.2 -> 59.2 MB) and failed to
-          # boot (likely bootloader size limit or early ZSTD self-test).
+          # ZRAM is LZ4-only: other compressor code is removed/disabled.
           cfg --enable ZRAM
           enable_if_defined ZRAM_WRITEBACK
           cfg --enable CRYPTO_LZ4
           cfg --disable CRYPTO_ZSTD
+          cfg --disable CRYPTO_LZO
+          cfg --disable CRYPTO_DEFLATE
+          cfg --disable CRYPTO_LZ4HC
+          cfg --disable CRYPTO_842
+          cfg --disable PPP_DEFLATE
 
           # I/O schedulers: default CFQ like stock. BFQ is blk-mq-only here and
           # is not exposed on this kernel's UFS path, so remove it completely.
@@ -488,9 +525,15 @@ jobs:
             exit 1
           fi
           if grep -q '^CONFIG_CRYPTO_ZSTD=y$' out/.config; then
-            echo "Config gate failed: CRYPTO_ZSTD should be disabled in the boot-test build."
+            echo "Config gate failed: CRYPTO_ZSTD should be disabled in the LZ4-only build."
             exit 1
           fi
+          for opt in CRYPTO_LZO CRYPTO_DEFLATE CRYPTO_LZ4HC CRYPTO_ZSTD CRYPTO_842 PPP_DEFLATE; do
+            if grep -Eq "^CONFIG_${opt}=[ym]$" out/.config; then
+              echo "Config gate failed: ${opt} should be disabled in the LZ4-only build."
+              exit 1
+            fi
+          done
           if ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y$' out/.config; then
             echo "Config gate failed: INIT_STACK_ALL_ZERO is not enabled."
             exit 1
