@@ -181,7 +181,7 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
           make O=out ARCH=arm64 vendor/sm8150-perf_defconfig
-          scripts/kconfig/merge_config.sh -m -O out \
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
             arch/arm64/configs/vendor/xiaomi/sm8150-common.config \
             arch/arm64/configs/vendor/xiaomi/nabu.config
 
@@ -443,7 +443,7 @@ jobs:
           sha256sum artifact-out/boot-maxepe-lineage-24.0-4.14.357.img | tee artifact-out/boot.img.sha256
 
       - name: Upload kernel artifact
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: maxepe-lineage-24.0-nabu-kernel
