@@ -176,7 +176,7 @@ jobs:
           mkdir -p out
 
           cat > /tmp/configure-kernel.sh <<'EOS'
-          set -eux
+          set -eu
 
           export ARCH=arm64
           export CC=clang
@@ -350,7 +350,7 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            msg=$(tail -c 6000 out/configure.log | tr '\n' ' ')
+            msg=$(tail -c 3500 out/configure.log | tr '\n' ' ')
             echo "::error title=Configure failed rc=${rc}::${msg}"
             exit "$rc"
           fi
