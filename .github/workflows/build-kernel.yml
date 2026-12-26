@@ -169,6 +169,31 @@ jobs:
           grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
           grep -Fq 'ksu_handle_sys_reboot' kernel/reboot.c
 
+      - name: Restore missing scripts/min-tool-version.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > scripts/min-tool-version.sh <<'EOF'
+          #!/bin/sh
+          case "$1" in
+          binutils)
+              echo 2.23.0
+              ;;
+          gcc)
+              echo 5.1.0
+              ;;
+          llvm)
+              echo 11.0.0
+              ;;
+          *)
+              echo "$1: unknown tool" >&2
+              exit 1
+              ;;
+          esac
+          EOF
+          chmod +x scripts/min-tool-version.sh
+          scripts/min-tool-version.sh binutils
+
       - name: Configure LineageOS kernel (nabu) + maxepe options
         shell: bash
         run: |
