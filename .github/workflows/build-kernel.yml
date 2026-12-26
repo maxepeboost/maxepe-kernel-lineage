@@ -338,12 +338,14 @@ jobs:
           cfg --disable HZ_300
           cfg --disable HZ_1000
 
-          # ZRAM: keep LZ4 as the default compressor (userspace selects lz4),
-          # but compile ZSTD so it can be selected at runtime for experiments.
+          # ZRAM: keep LZ4 as the default compressor.
+          # CRYPTO_ZSTD is temporarily disabled for the boot-test build: with
+          # ZSTD enabled the Image grew ~2 MB (57.2 -> 59.2 MB) and failed to
+          # boot (likely bootloader size limit or early ZSTD self-test).
           cfg --enable ZRAM
           enable_if_defined ZRAM_WRITEBACK
           cfg --enable CRYPTO_LZ4
-          cfg --enable CRYPTO_ZSTD
+          cfg --disable CRYPTO_ZSTD
 
           # I/O schedulers: default CFQ like stock. BFQ is blk-mq-only here and
           # is not exposed on this kernel's UFS path, so remove it completely.
@@ -485,8 +487,8 @@ jobs:
             echo "Config gate failed: LZ4 ZRAM compressor is not enabled."
             exit 1
           fi
-          if ! grep -q '^CONFIG_CRYPTO_ZSTD=y$' out/.config; then
-            echo "Config gate failed: ZSTD ZRAM compressor is not enabled."
+          if grep -q '^CONFIG_CRYPTO_ZSTD=y$' out/.config; then
+            echo "Config gate failed: CRYPTO_ZSTD should be disabled in the boot-test build."
             exit 1
           fi
           if ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y$' out/.config; then
@@ -504,7 +506,7 @@ jobs:
 
           {
             grep -E '^(CONFIG_LOCALVERSION=|CONFIG_HZ=|CONFIG_ZRAM=|CONFIG_ZRAM_|CONFIG_CRYPTO_ZSTD=|CONFIG_CRYPTO_LZ4=|CONFIG_IOSCHED_|CONFIG_IOSCHED_BFQ|CONFIG_DEFAULT_IOSCHED=|CONFIG_CPU_FREQ_DEFAULT_GOV_|CONFIG_CPU_FREQ_GOV_|CONFIG_DEVFREQ_GOV_|CONFIG_TCP_CONG_|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU=|CONFIG_KSU_MANUAL_HOOK=|CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR=|CONFIG_INIT_STACK_ALL_ZERO=|CONFIG_KFENCE|CONFIG_DEBUG_LIST|CONFIG_SCHED_DEBUG)' out/.config || true
-            for opt in SLUB_DEBUG PAGE_OWNER DEBUG_PAGEALLOC PAGE_POISONING DEBUG_SPINLOCK DEBUG_MUTEXES DEBUG_FS QCOM_RTB PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG MODULE_SIG_FORCE DEBUG_INFO KFENCE BUG_ON_DATA_CORRUPTION DEBUG_LIST DEBUG_BUGVERBOSE SCHED_DEBUG DRM_SDE_EVTLOG_DEBUG MSM_SDE_ROTATOR_EVTLOG_DEBUG TOUCHSCREEN_NVT_DEBUG_FS VSERVICES_LOCK_DEBUG SPMI_MSM_PMIC_ARB_DEBUG VIDEO_ADV_DEBUG IOSCHED_BFQ; do
+            for opt in SLUB_DEBUG PAGE_OWNER DEBUG_PAGEALLOC PAGE_POISONING DEBUG_SPINLOCK DEBUG_MUTEXES DEBUG_FS QCOM_RTB PANIC_ON_OOPS PANIC_ON_SCHED_BUG MODULE_SIG MODULE_SIG_FORCE DEBUG_INFO KFENCE BUG_ON_DATA_CORRUPTION DEBUG_LIST DEBUG_BUGVERBOSE SCHED_DEBUG DRM_SDE_EVTLOG_DEBUG MSM_SDE_ROTATOR_EVTLOG_DEBUG TOUCHSCREEN_NVT_DEBUG_FS VSERVICES_LOCK_DEBUG SPMI_MSM_PMIC_ARB_DEBUG VIDEO_ADV_DEBUG IOSCHED_BFQ CRYPTO_ZSTD; do
               if grep -q "^# CONFIG_${opt} is not set$" out/.config; then
                 echo "# CONFIG_${opt} is not set"
               fi
