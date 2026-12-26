@@ -380,6 +380,25 @@ jobs:
             exit "$rc"
           fi
 
+      - name: Patch interactive governor for this 4.14 tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          import re
+          p = Path("drivers/cpufreq/cpufreq_interactive.c")
+          if not p.is_file():
+              raise SystemExit("cpufreq_interactive.c not found")
+          text = p.read_text()
+          pattern = r"^[ \t]*\.max_transition_latency[ \t]*=[ \t]*TRANSITION_LATENCY_LIMIT,[ \t]*$"
+          updated, count = re.subn(pattern, "", text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              raise SystemExit("Expected one max_transition_latency initializer; found %d" % count)
+          p.write_text(updated)
+          print("Removed stale max_transition_latency initializer; Interactive remains enabled")
+          PY_PATCH
+
       - name: Build kernel Image
         shell: bash
         run: |
