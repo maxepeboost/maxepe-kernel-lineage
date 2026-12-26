@@ -392,6 +392,7 @@ jobs:
           ld.lld --version | head -n 1
           aarch64-linux-gnu-ld --version | head -n 1
 
+          set +e
           make -j"$(nproc)" O=out ARCH=arm64 \
             CC=clang \
             LD=ld.lld \
@@ -408,6 +409,13 @@ jobs:
             KSU_VERSION_OVERRIDE=33355 \
             KSU_VERSION_TAG_OVERRIDE=v3.4.2 \
             Image 2>&1 | tee out/build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            msg=$(tail -c 3500 out/build.log | tr '\n' ' ')
+            echo "::error title=Build failed rc=${rc}::${msg}"
+            exit "$rc"
+          fi
 
           test -s out/arch/arm64/boot/Image
           test -s out/System.map
