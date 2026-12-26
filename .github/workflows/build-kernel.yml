@@ -383,6 +383,11 @@ jobs:
           cfg --disable CRYPTO_LZ4HC
           cfg --disable CRYPTO_842
           cfg --disable PPP_DEFLATE
+          # IPComp (IPsec compression) and PPP deflate are what keep
+          # CRYPTO_DEFLATE selected; disable them too for a true DEFLATE-free build.
+          cfg --disable INET_IPCOMP
+          cfg --disable INET6_IPCOMP
+          cfg --disable XFRM_IPCOMP
 
           # I/O schedulers: default CFQ like stock. BFQ is blk-mq-only here and
           # is not exposed on this kernel's UFS path, so remove it completely.
@@ -528,7 +533,7 @@ jobs:
             echo "Config gate failed: CRYPTO_ZSTD should be disabled in the LZ4-only build."
             exit 1
           fi
-          for opt in CRYPTO_LZO CRYPTO_DEFLATE CRYPTO_LZ4HC CRYPTO_ZSTD CRYPTO_842 PPP_DEFLATE; do
+          for opt in CRYPTO_LZO CRYPTO_DEFLATE CRYPTO_LZ4HC CRYPTO_ZSTD CRYPTO_842 PPP_DEFLATE LZO_COMPRESS LZO_DECOMPRESS LZ4HC_COMPRESS; do
             if grep -Eq "^CONFIG_${opt}=[ym]$" out/.config; then
               echo "Config gate failed: ${opt} should be disabled in the LZ4-only build."
               exit 1
