@@ -412,7 +412,15 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            msg=$(tail -c 3500 out/build.log | tr '\n' ' ')
+            first=$(grep -n -i -E 'error:|fatal error|undefined reference|No such file|not found|collect2|Error [0-9]|Killed|Segmentation fault' out/build.log | grep -v -i 'LLVM ERROR: IO failure on output stream' | head -n 1 | cut -d: -f1 || true)
+            if [ -n "$first" ]; then
+              start=$((first > 6 ? first - 6 : 1))
+              end=$((first + 18))
+              msg=$(sed -n "${start},${end}p" out/build.log | tr '\n' ' ')
+            else
+              msg=$(grep -v -F 'LLVM ERROR: IO failure on output stream' out/build.log | tail -c 3500 | tr '\n' ' ')
+            fi
+            msg=${msg:0:3500}
             echo "::error title=Build failed rc=${rc}::${msg}"
             exit "$rc"
           fi
