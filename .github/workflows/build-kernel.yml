@@ -48,8 +48,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          git clone --depth=1 --branch legacy \
-            https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          # Pin to the last legacy commit with KernelSU UAPI v5, matching the
+          # official v3.4.2 / 33355 manager APK (manager UAPI 5). The legacy
+          # branch HEAD has since moved to UAPI 6/7 and warns in the manager.
+          git init KernelSU-Next
+          git -C KernelSU-Next remote add origin \
+            https://github.com/KernelSU-Next/KernelSU-Next.git
+          git -C KernelSU-Next fetch --depth=1 origin \
+            e3292239f3b8384cc52bdc6f23995d643271a7ce
+          git -C KernelSU-Next checkout --detach FETCH_HEAD
+
+          grep -Eq '^#define KERNEL_SU_UAPI_VERSION[[:space:]]+5$' \
+            KernelSU-Next/uapi/supercall.h
 
           # Official KernelSU Next v3.4.2 manager APK (33355) uses this signer.
           grep -q '^ifndef KSU_NEXT_MANAGER_SIZE' KernelSU-Next/kernel/Kbuild
@@ -290,6 +300,7 @@ jobs:
           cat > /tmp/configure-kernel.sh <<'EOS'
           set -eu
 
+          export PATH="$HOME/toolchains/clang/bin:$PATH"
           export ARCH=arm64
           export CC=clang
           export LD=ld.lld
